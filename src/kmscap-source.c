@@ -29,6 +29,7 @@
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,6 +38,20 @@
 /* ---------------------------------------------------------------------- */
 /* Source state                                                              */
 /* ---------------------------------------------------------------------- */
+
+#define KMSCAP_FB_CACHE_SIZE 8
+#define KMSCAP_CURSOR_CACHE_SIZE 4
+
+typedef struct {
+	uint32_t      fb_id;
+	ino_t         ino;
+	kms_fb_t      fb;
+	gs_texture_t *texture;
+	gs_texture_t *texture_uv;
+	uint8_t      *map;
+	size_t        map_len;
+	uint64_t      last_used;
+} kmscap_fb_slot_t;
 
 typedef struct {
 	obs_source_t *source;
@@ -54,6 +69,10 @@ typedef struct {
 	kms_fb_t     fb;       /* metadata + DMA-BUF fds            */
 	gs_texture_t *texture; /* imported EGL texture (Y or RGB)   */
 	gs_texture_t *texture_uv; /* UV plane for NV12              */
+	ino_t         fb_ino;
+
+	kmscap_fb_slot_t fb_cache[KMSCAP_FB_CACHE_SIZE];
+	uint64_t         fb_seq;
 
 	/* NV12 shader */
 	gs_effect_t  *nv12_effect;
@@ -68,6 +87,8 @@ typedef struct {
 	bool         cursor_visible;
 	uint8_t      *cursor_map;
 	size_t       cursor_map_len;
+	ino_t        cursor_ino;
+	kmscap_fb_slot_t cursor_cache[KMSCAP_CURSOR_CACHE_SIZE];
 	int          cursor_x;
 	int          cursor_y;
 } kmscap_ctx_t;
@@ -123,6 +144,163 @@ static bool kmscap_open(kmscap_ctx_t *ctx);
 /* Internal helpers                                                         */
 /* ---------------------------------------------------------------------- */
 
+static void kmscap_reset_fb(kms_fb_t *fb)
+{
+	memset(fb, 0, sizeof(*fb));
+	for (int i = 0; i < KMS_MAX_PLANES; i++)
+		fb->fds[i] = -1;
+}
+
+/* fb ids get reused once the compositor removes an fb, so key the cache on
+ * the dmabuf too. Re-exporting a buffer whose dmabuf is still open returns
+ * that same dmabuf, so its inode identifies the buffer. */
+static ino_t kmscap_fd_ino(int fd)
+{
+	struct stat st;
+	if (fd < 0 || fstat(fd, &st) != 0)
+		return 0;
+	return st.st_ino;
+}
+
+static void kmscap_slot_clear(kmscap_fb_slot_t *slot)
+{
+	memset(slot, 0, sizeof(*slot));
+	kmscap_reset_fb(&slot->fb);
+}
+
+/* Must be called inside obs_enter_graphics(). */
+static void kmscap_slot_free(kmscap_fb_slot_t *slot)
+{
+	if (slot->texture)
+		gs_texture_destroy(slot->texture);
+	if (slot->texture_uv)
+		gs_texture_destroy(slot->texture_uv);
+	if (slot->map)
+		munmap(slot->map, slot->map_len);
+	kms_release_fb_fds(&slot->fb);
+	kmscap_slot_clear(slot);
+}
+
+static kmscap_fb_slot_t *kmscap_slot_evict(kmscap_fb_slot_t *slots, int n)
+{
+	kmscap_fb_slot_t *slot = &slots[0];
+	for (int i = 1; i < n; i++) {
+		if (slots[i].last_used < slot->last_used)
+			slot = &slots[i];
+	}
+	if (slot->texture) {
+		obs_enter_graphics();
+		kmscap_slot_free(slot);
+		obs_leave_graphics();
+	}
+	return slot;
+}
+
+static kmscap_fb_slot_t *kmscap_slot_find(kmscap_fb_slot_t *slots, int n,
+					  const kms_fb_t *fb, uint32_t fb_id,
+					  ino_t ino)
+{
+	for (int i = 0; i < n; i++) {
+		kmscap_fb_slot_t *slot = &slots[i];
+		if (!slot->texture || slot->fb_id != fb_id)
+			continue;
+
+		if (ino != 0 && slot->ino == ino &&
+		    slot->fb.width == fb->width &&
+		    slot->fb.height == fb->height &&
+		    slot->fb.fourcc == fb->fourcc &&
+		    slot->fb.modifiers[0] == fb->modifiers[0])
+			return slot;
+
+		obs_enter_graphics();
+		kmscap_slot_free(slot);
+		obs_leave_graphics();
+	}
+	return NULL;
+}
+
+static void kmscap_park_current(kmscap_ctx_t *ctx)
+{
+	if (ctx->texture) {
+		kmscap_fb_slot_t *slot =
+			kmscap_slot_evict(ctx->fb_cache, KMSCAP_FB_CACHE_SIZE);
+		slot->fb_id      = ctx->fb_id;
+		slot->ino        = ctx->fb_ino;
+		slot->fb         = ctx->fb;
+		slot->texture    = ctx->texture;
+		slot->texture_uv = ctx->texture_uv;
+		slot->last_used  = ++ctx->fb_seq;
+	} else {
+		kms_release_fb_fds(&ctx->fb);
+	}
+
+	ctx->texture    = NULL;
+	ctx->texture_uv = NULL;
+	kmscap_reset_fb(&ctx->fb);
+	ctx->fb_id  = 0;
+	ctx->fb_ino = 0;
+}
+
+static bool kmscap_take_cached(kmscap_ctx_t *ctx, const kms_fb_t *fb,
+			       uint32_t fb_id, ino_t ino)
+{
+	kmscap_fb_slot_t *slot = kmscap_slot_find(
+		ctx->fb_cache, KMSCAP_FB_CACHE_SIZE, fb, fb_id, ino);
+	if (!slot)
+		return false;
+
+	ctx->fb_id      = fb_id;
+	ctx->fb_ino     = ino;
+	ctx->fb         = slot->fb;
+	ctx->texture    = slot->texture;
+	ctx->texture_uv = slot->texture_uv;
+	kmscap_slot_clear(slot);
+	return true;
+}
+
+static void kmscap_cursor_park(kmscap_ctx_t *ctx)
+{
+	if (ctx->cursor_texture) {
+		kmscap_fb_slot_t *slot = kmscap_slot_evict(
+			ctx->cursor_cache, KMSCAP_CURSOR_CACHE_SIZE);
+		slot->fb_id     = ctx->cursor_fb_id;
+		slot->ino       = ctx->cursor_ino;
+		slot->fb        = ctx->cursor_fb;
+		slot->texture   = ctx->cursor_texture;
+		slot->map       = ctx->cursor_map;
+		slot->map_len   = ctx->cursor_map_len;
+		slot->last_used = ++ctx->fb_seq;
+	} else {
+		kmscap_cursor_unmap(ctx);
+		kms_release_fb_fds(&ctx->cursor_fb);
+	}
+
+	ctx->cursor_texture = NULL;
+	ctx->cursor_map     = NULL;
+	ctx->cursor_map_len = 0;
+	kmscap_reset_fb(&ctx->cursor_fb);
+	ctx->cursor_fb_id = 0;
+	ctx->cursor_ino   = 0;
+}
+
+static bool kmscap_cursor_take_cached(kmscap_ctx_t *ctx, const kms_fb_t *fb,
+				      uint32_t fb_id, ino_t ino)
+{
+	kmscap_fb_slot_t *slot = kmscap_slot_find(
+		ctx->cursor_cache, KMSCAP_CURSOR_CACHE_SIZE, fb, fb_id, ino);
+	if (!slot)
+		return false;
+
+	ctx->cursor_fb_id   = fb_id;
+	ctx->cursor_ino     = ino;
+	ctx->cursor_fb      = slot->fb;
+	ctx->cursor_texture = slot->texture;
+	ctx->cursor_map     = slot->map;
+	ctx->cursor_map_len = slot->map_len;
+	kmscap_slot_clear(slot);
+	return true;
+}
+
 /* Destroy the current EGL texture(s) and close DMA-BUF fds. */
 static void kmscap_destroy_texture(kmscap_ctx_t *ctx)
 {
@@ -135,12 +313,15 @@ static void kmscap_destroy_texture(kmscap_ctx_t *ctx)
 		gs_texture_destroy(ctx->texture_uv);
 		ctx->texture_uv = NULL;
 	}
+	for (int i = 0; i < KMSCAP_FB_CACHE_SIZE; i++)
+		kmscap_slot_free(&ctx->fb_cache[i]);
+	for (int i = 0; i < KMSCAP_CURSOR_CACHE_SIZE; i++)
+		kmscap_slot_free(&ctx->cursor_cache[i]);
 	obs_leave_graphics();
 	kms_release_fb_fds(&ctx->fb);
-	memset(&ctx->fb, 0, sizeof(ctx->fb));
-	for (int i = 0; i < KMS_MAX_PLANES; i++)
-		ctx->fb.fds[i] = -1;
-	ctx->fb_id = 0;
+	kmscap_reset_fb(&ctx->fb);
+	ctx->fb_id  = 0;
+	ctx->fb_ino = 0;
 
 	if (ctx->cursor_texture) {
 		obs_enter_graphics();
@@ -150,10 +331,9 @@ static void kmscap_destroy_texture(kmscap_ctx_t *ctx)
 	}
 	kmscap_cursor_unmap(ctx);
 	kms_release_fb_fds(&ctx->cursor_fb);
-	memset(&ctx->cursor_fb, 0, sizeof(ctx->cursor_fb));
-	for (int i = 0; i < KMS_MAX_PLANES; i++)
-		ctx->cursor_fb.fds[i] = -1;
+	kmscap_reset_fb(&ctx->cursor_fb);
 	ctx->cursor_fb_id = 0;
+	ctx->cursor_ino   = 0;
 }
 
 /*
@@ -253,16 +433,25 @@ static bool kmscap_import_fb(kmscap_ctx_t *ctx)
 	if (fb_id == ctx->fb_id && ctx->texture)
 		return true;
 
-	/* Drop old texture / fds before re-importing. */
-	kmscap_destroy_texture(ctx);
+	kmscap_park_current(ctx);
 	ctx->fb_id = fb_id;
 
-	if (!ipc_kms_get_fb2_and_fds(ctx->ipc_fd, fb_id, &ctx->fb)) {
+	kms_fb_t fb;
+	kmscap_reset_fb(&fb);
+	if (!ipc_kms_get_fb2_and_fds(ctx->ipc_fd, fb_id, &fb)) {
 		blog(LOG_ERROR,
 		     "[kmscap] Failed to get FB2 and FDs for fb_id=%u via helper",
 		     fb_id);
 		return false;
 	}
+
+	ino_t ino = kmscap_fd_ino(fb.fds[0]);
+	if (kmscap_take_cached(ctx, &fb, fb_id, ino)) {
+		kms_release_fb_fds(&fb);
+		return true;
+	}
+	ctx->fb     = fb;
+	ctx->fb_ino = ino;
 
 	bool has_modifiers = (ctx->fb.flags & DRM_MODE_FB_MODIFIERS) != 0;
 	if (has_modifiers && ctx->fb.modifiers[0] == DRM_FORMAT_MOD_INVALID)
@@ -409,20 +598,24 @@ static bool kmscap_import_cursor_fb(kmscap_ctx_t *ctx)
 		return ctx->cursor_texture != NULL;
 	}
 
-	if (ctx->cursor_texture) {
-		obs_enter_graphics();
-		gs_texture_destroy(ctx->cursor_texture);
-		obs_leave_graphics();
-		ctx->cursor_texture = NULL;
-	}
-	kmscap_cursor_unmap(ctx);
-	kms_release_fb_fds(&ctx->cursor_fb);
+	kmscap_cursor_park(ctx);
 	ctx->cursor_fb_id = fb_id;
 
-	if (!ipc_kms_get_fb2_and_fds(ctx->ipc_fd, fb_id, &ctx->cursor_fb)) {
+	kms_fb_t fb;
+	kmscap_reset_fb(&fb);
+	if (!ipc_kms_get_fb2_and_fds(ctx->ipc_fd, fb_id, &fb)) {
 		blog(LOG_ERROR, "[kmscap] Failed to get cursor FB and FDs");
 		return false;
 	}
+
+	ino_t ino = kmscap_fd_ino(fb.fds[0]);
+	if (kmscap_cursor_take_cached(ctx, &fb, fb_id, ino)) {
+		kms_release_fb_fds(&fb);
+		kmscap_cursor_upload(ctx);
+		return true;
+	}
+	ctx->cursor_fb  = fb;
+	ctx->cursor_ino = ino;
 
 	int      gs_fmt    = kms_fourcc_to_gs_format(ctx->cursor_fb.fourcc);
 	uint32_t n         = ctx->cursor_fb.num_planes;
@@ -573,6 +766,10 @@ static void *kmscap_create(obs_data_t *settings, obs_source_t *source)
 		ctx->fb.fds[i] = -1;
 		ctx->cursor_fb.fds[i] = -1;
 	}
+	for (int i = 0; i < KMSCAP_FB_CACHE_SIZE; i++)
+		kmscap_reset_fb(&ctx->fb_cache[i].fb);
+	for (int i = 0; i < KMSCAP_CURSOR_CACHE_SIZE; i++)
+		kmscap_reset_fb(&ctx->cursor_cache[i].fb);
 
 	/* Load the NV12 YUV→RGB conversion effect. */
 	char *effect_path = obs_module_file("effects/kmscap-nv12.effect");
@@ -647,11 +844,8 @@ static void kmscap_video_tick(void *data, float seconds)
 	if (current_fb == 0)
 		return;
 
-	if (current_fb != ctx->fb_id) {
-		blog(LOG_DEBUG, "[kmscap] FB changed %u -> %u, re-importing",
-		     ctx->fb_id, current_fb);
+	if (current_fb != ctx->fb_id)
 		kmscap_import_fb(ctx);
-	}
 
 	/* Cursor update */
 	if (ctx->capture_cursor && ctx->cursor_plane_id != 0) {
