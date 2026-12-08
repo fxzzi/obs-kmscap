@@ -19,6 +19,29 @@
 #include <signal.h>
 
 static int g_drm_fd = -1;
+static uint32_t g_primary_crtc;
+static uint32_t g_primary_plane;
+
+static bool get_current_fb_id(uint32_t crtc_id, uint32_t *fb_id)
+{
+	if (crtc_id != g_primary_crtc) {
+		g_primary_crtc  = crtc_id;
+		g_primary_plane = kms_find_primary_plane(g_drm_fd, crtc_id);
+	}
+
+	*fb_id = 0;
+	if (g_primary_plane &&
+	    kms_get_plane_fb(g_drm_fd, g_primary_plane, fb_id, NULL, NULL) &&
+	    *fb_id != 0)
+		return true;
+
+	drmModeCrtcPtr crtc = drmModeGetCrtc(g_drm_fd, crtc_id);
+	if (!crtc)
+		return false;
+	*fb_id = crtc->buffer_id;
+	drmModeFreeCrtc(crtc);
+	return true;
+}
 
 static void handle_request(int ipc_fd, const struct kms_req *req)
 {
@@ -30,6 +53,8 @@ static void handle_request(int ipc_fd, const struct kms_req *req)
 			kms_close_device(g_drm_fd);
 			g_drm_fd = -1;
 		}
+		g_primary_crtc  = 0;
+		g_primary_plane = 0;
 		g_drm_fd = kms_open_device(req->device_path);
 		resp.status = (g_drm_fd >= 0) ? 0 : -1;
 		ipc_send_resp(ipc_fd, &resp, NULL, 0);
@@ -52,21 +77,8 @@ static void handle_request(int ipc_fd, const struct kms_req *req)
 	case KMS_REQ_GET_CURRENT_FB_ID:
 		if (g_drm_fd < 0) {
 			resp.status = -1;
-		} else {
-			uint32_t primary_plane = kms_find_primary_plane(g_drm_fd, req->crtc_id);
-			uint32_t fb_id = 0;
-			if (primary_plane && kms_get_plane_fb(g_drm_fd, primary_plane, &fb_id, NULL, NULL) && fb_id != 0) {
-				resp.fb_id = fb_id;
-			} else {
-				drmModeCrtcPtr crtc = drmModeGetCrtc(g_drm_fd, req->crtc_id);
-				if (crtc) {
-					resp.fb_id = crtc->buffer_id;
-					drmModeFreeCrtc(crtc);
-				} else {
-					resp.fb_id = 0;
-					resp.status = -1;
-				}
-			}
+		} else if (!get_current_fb_id(req->crtc_id, &resp.fb_id)) {
+			resp.status = -1;
 		}
 		ipc_send_resp(ipc_fd, &resp, NULL, 0);
 		break;
