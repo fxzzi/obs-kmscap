@@ -67,20 +67,12 @@ int ipc_kms_open_device(const char *path, pid_t *helper_pid)
 		char fd_str[16];
 		snprintf(fd_str, sizeof(fd_str), "%d", sv[1]);
 
-		/* We check several locations for the helper binary */
-		const char *paths[] = {
-			CMAKE_INSTALL_PREFIX "/bin/obs-kmscap-helper",
-			"/usr/local/bin/obs-kmscap-helper",
-			"/usr/bin/obs-kmscap-helper",
-			"./obs-kmscap-helper",
-			NULL
-		};
+		/* PATH first, so a capability wrapper (e.g. NixOS
+		 * security.wrappers) wins over the unprivileged installed binary */
+		execlp("obs-kmscap-helper", "obs-kmscap-helper", fd_str, NULL);
+		execl(CMAKE_INSTALL_PREFIX "/bin/obs-kmscap-helper",
+		      "obs-kmscap-helper", fd_str, NULL);
 
-		for (int i = 0; paths[i] != NULL; i++) {
-			execl(paths[i], "obs-kmscap-helper", fd_str, NULL);
-		}
-
-		/* If we get here, execl failed for all paths */
 		fprintf(stderr, "[kmscap-helper] Failed to execute helper daemon: %s\n", strerror(errno));
 		exit(1);
 	}
