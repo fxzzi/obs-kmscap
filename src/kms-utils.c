@@ -451,6 +451,10 @@ int kms_fourcc_to_gs_format(uint32_t fourcc)
 		return GS_RGBA;
 	case DRM_FORMAT_XBGR8888:
 		return GS_RGBA; /* closest available */
+	/* GS_R10G10B10A2 is DRM's [AX]BGR2101010. [AX]RGB2101010 has no gs
+	 * equivalent, but EGL samples by the real fourcc so it's only a hint. */
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_ABGR2101010:
 	case DRM_FORMAT_XRGB2101010:
 	case DRM_FORMAT_ARGB2101010:
 		return GS_R10G10B10A2;
