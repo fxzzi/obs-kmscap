@@ -41,8 +41,12 @@
 /* Device open/close                                                        */
 /* ---------------------------------------------------------------------- */
 
+static void kms_plane_props_reset(void);
+
 int kms_open_device(const char *path)
 {
+	kms_plane_props_reset();
+
 	int fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		blog(LOG_WARNING, "[kmscap] Cannot open DRI device %s: %s",
@@ -224,35 +228,88 @@ uint32_t kms_find_primary_plane(int fd, uint32_t crtc_id)
 	return kms_find_plane_by_type(fd, crtc_id, DRM_PLANE_TYPE_PRIMARY);
 }
 
+#define KMS_PLANE_PROPS_CACHE 8
+
+typedef struct {
+	uint32_t plane_id;
+	uint32_t fb, x, y;
+} kms_plane_props_t;
+
+static kms_plane_props_t g_plane_props[KMS_PLANE_PROPS_CACHE];
+static unsigned g_plane_props_next;
+
+static void kms_plane_props_reset(void)
+{
+	memset(g_plane_props, 0, sizeof(g_plane_props));
+	g_plane_props_next = 0;
+}
+
+static const kms_plane_props_t *kms_plane_props(int fd, uint32_t plane_id)
+{
+	for (int i = 0; i < KMS_PLANE_PROPS_CACHE; i++) {
+		if (g_plane_props[i].plane_id == plane_id)
+			return &g_plane_props[i];
+	}
+
+	drmModeObjectPropertiesPtr props =
+		drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE);
+	if (!props)
+		return NULL;
+
+	kms_plane_props_t pp = { .plane_id = plane_id };
+	for (uint32_t i = 0; i < props->count_props; i++) {
+		drmModePropertyPtr prop = drmModeGetProperty(fd, props->props[i]);
+		if (!prop)
+			continue;
+		if (strcmp(prop->name, "FB_ID") == 0)
+			pp.fb = prop->prop_id;
+		else if (strcmp(prop->name, "CRTC_X") == 0)
+			pp.x = prop->prop_id;
+		else if (strcmp(prop->name, "CRTC_Y") == 0)
+			pp.y = prop->prop_id;
+		drmModeFreeProperty(prop);
+	}
+	drmModeFreeObjectProperties(props);
+
+	if (!pp.fb)
+		return NULL;
+
+	kms_plane_props_t *slot =
+		&g_plane_props[g_plane_props_next++ % KMS_PLANE_PROPS_CACHE];
+	*slot = pp;
+	return slot;
+}
+
 bool kms_get_plane_fb(int fd, uint32_t plane_id, uint32_t *fb_id, int *x, int *y) {
 	if (fd < 0 || plane_id == 0 || !fb_id) return false;
-	
-	drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE);
+
+	const kms_plane_props_t *pp = kms_plane_props(fd, plane_id);
 	bool found_x = false, found_y = false, found_fb = false;
-	
+
+	drmModeObjectPropertiesPtr props = pp ?
+		drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE) : NULL;
 	if (props) {
 		for (uint32_t i = 0; i < props->count_props; i++) {
-			drmModePropertyPtr prop = drmModeGetProperty(fd, props->props[i]);
-			if (!prop) continue;
-			
-			if (strcmp(prop->name, "CRTC_X") == 0) {
-				if (x) *x = (int)(int64_t)props->prop_values[i];
-				found_x = true;
-			} else if (strcmp(prop->name, "CRTC_Y") == 0) {
-				if (y) *y = (int)(int64_t)props->prop_values[i];
-				found_y = true;
-			} else if (strcmp(prop->name, "FB_ID") == 0) {
-				*fb_id = (uint32_t)props->prop_values[i];
+			uint32_t id = props->props[i];
+			uint64_t val = props->prop_values[i];
+			if (id == pp->fb) {
+				*fb_id = (uint32_t)val;
 				found_fb = true;
+			} else if (pp->x && id == pp->x) {
+				if (x) *x = (int)(int64_t)val;
+				found_x = true;
+			} else if (pp->y && id == pp->y) {
+				if (y) *y = (int)(int64_t)val;
+				found_y = true;
 			}
-			
-			drmModeFreeProperty(prop);
-			if (found_x && found_y && found_fb) break;
 		}
 		drmModeFreeObjectProperties(props);
 	}
-	
-	/* Fallback if atomic properties aren't available or we missed one */
+
+	if (found_fb && (found_x || !x) && (found_y || !y))
+		return true;
+
+	/* without DRM_CLIENT_CAP_ATOMIC planes don't expose these properties */
 	drmModePlanePtr p = drmModeGetPlane(fd, plane_id);
 	if (p) {
 		if (!found_fb) *fb_id = p->fb_id;
