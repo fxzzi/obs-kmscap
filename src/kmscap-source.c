@@ -26,6 +26,9 @@
 #include <graphics/matrix4.h>
 
 #include <errno.h>
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -62,9 +65,40 @@ typedef struct {
 	uint32_t     cursor_fb_id;
 	kms_fb_t     cursor_fb;
 	gs_texture_t *cursor_texture;
+	bool         cursor_visible;
+	uint8_t      *cursor_map;
+	size_t       cursor_map_len;
 	int          cursor_x;
 	int          cursor_y;
 } kmscap_ctx_t;
+
+static void kmscap_cursor_unmap(kmscap_ctx_t *ctx)
+{
+	if (ctx->cursor_map) {
+		munmap(ctx->cursor_map, ctx->cursor_map_len);
+		ctx->cursor_map     = NULL;
+		ctx->cursor_map_len = 0;
+	}
+}
+
+static void kmscap_cursor_upload(kmscap_ctx_t *ctx)
+{
+	if (!ctx->cursor_map || !ctx->cursor_texture)
+		return;
+
+	int fd = ctx->cursor_fb.fds[0];
+	struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+	ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+
+	obs_enter_graphics();
+	gs_texture_set_image(ctx->cursor_texture,
+			     ctx->cursor_map + ctx->cursor_fb.offsets[0],
+			     ctx->cursor_fb.pitches[0], false);
+	obs_leave_graphics();
+
+	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+	ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+}
 
 /* ---------------------------------------------------------------------- */
 /* Settings property names                                                  */
@@ -114,6 +148,7 @@ static void kmscap_destroy_texture(kmscap_ctx_t *ctx)
 		obs_leave_graphics();
 		ctx->cursor_texture = NULL;
 	}
+	kmscap_cursor_unmap(ctx);
 	kms_release_fb_fds(&ctx->cursor_fb);
 	memset(&ctx->cursor_fb, 0, sizeof(ctx->cursor_fb));
 	for (int i = 0; i < KMS_MAX_PLANES; i++)
@@ -364,11 +399,15 @@ static bool kmscap_import_cursor_fb(kmscap_ctx_t *ctx)
 	ctx->cursor_x = cx;
 	ctx->cursor_y = cy;
 
+	ctx->cursor_visible = fb_id != 0;
 	if (fb_id == 0)
 		return true; /* Hidden cursor */
 
-	if (fb_id == ctx->cursor_fb_id && ctx->cursor_texture)
-		return true;
+	if (fb_id == ctx->cursor_fb_id) {
+		/* a CPU-mapped buffer may have been redrawn in place */
+		kmscap_cursor_upload(ctx);
+		return ctx->cursor_texture != NULL;
+	}
 
 	if (ctx->cursor_texture) {
 		obs_enter_graphics();
@@ -376,6 +415,7 @@ static bool kmscap_import_cursor_fb(kmscap_ctx_t *ctx)
 		obs_leave_graphics();
 		ctx->cursor_texture = NULL;
 	}
+	kmscap_cursor_unmap(ctx);
 	kms_release_fb_fds(&ctx->cursor_fb);
 	ctx->cursor_fb_id = fb_id;
 
@@ -409,6 +449,33 @@ static bool kmscap_import_cursor_fb(kmscap_ctx_t *ctx)
 		(enum gs_color_format)gs_fmt,
 		n, fds, strides, offsets, has_modifiers ? modifiers : NULL);
 	obs_leave_graphics();
+
+	/* EGL can't import every buffer: NVIDIA rejects dumb buffers, which is
+	 * what e.g. Hyprland/aquamarine scans cursors out of there. Cursors are
+	 * tiny and linear, so fall back to mmap'ing the dmabuf and uploading. */
+	if (!ctx->cursor_texture && n == 1 &&
+	    (!has_modifiers || modifiers[0] == DRM_FORMAT_MOD_LINEAR)) {
+		size_t len = (size_t)offsets[0] + (size_t)strides[0] * ctx->cursor_fb.height;
+		void *map  = mmap(NULL, len, PROT_READ, MAP_SHARED, fds[0], 0);
+		if (map == MAP_FAILED) {
+			blog(LOG_ERROR, "[kmscap] Failed to mmap cursor dmabuf (fb_id=%u): %s",
+			     fb_id, strerror(errno));
+		} else {
+			ctx->cursor_map     = map;
+			ctx->cursor_map_len = len;
+			obs_enter_graphics();
+			ctx->cursor_texture = gs_texture_create(
+				ctx->cursor_fb.width, ctx->cursor_fb.height,
+				(enum gs_color_format)gs_fmt, 1, NULL, GS_DYNAMIC);
+			obs_leave_graphics();
+			if (ctx->cursor_texture) {
+				kmscap_cursor_upload(ctx);
+				blog(LOG_INFO, "[kmscap] Using CPU copy for cursor fb_id=%u", fb_id);
+			} else {
+				kmscap_cursor_unmap(ctx);
+			}
+		}
+	}
 
 	if (!ctx->cursor_texture) {
 		blog(LOG_ERROR, "[kmscap] Failed to create cursor texture (fb_id=%u)", fb_id);
@@ -619,7 +686,10 @@ static void kmscap_video_render(void *data, gs_effect_t *effect)
 			gs_draw_sprite(ctx->texture, 0, ctx->fb.width, ctx->fb.height);
 
 		/* Cursor is always ARGB — draw it with the default effect on top */
-		if (ctx->capture_cursor && ctx->cursor_texture && ctx->cursor_fb_id != 0) {
+		if (ctx->capture_cursor && ctx->cursor_texture && ctx->cursor_visible) {
+			/* KMS cursor planes are premultiplied */
+			gs_blend_state_push();
+			gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 			gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 			gs_eparam_t *img = gs_effect_get_param_by_name(def, "image");
 			gs_effect_set_texture(img, ctx->cursor_texture);
@@ -629,6 +699,7 @@ static void kmscap_video_render(void *data, gs_effect_t *effect)
 				gs_draw_sprite(ctx->cursor_texture, 0, 0, 0);
 				gs_matrix_pop();
 			}
+			gs_blend_state_pop();
 		}
 		return;
 	}
@@ -643,7 +714,10 @@ static void kmscap_video_render(void *data, gs_effect_t *effect)
 	while (gs_effect_loop(effect, "Draw")) {
 		gs_draw_sprite(ctx->texture, 0, 0, 0);
 
-		if (ctx->capture_cursor && ctx->cursor_texture && ctx->cursor_fb_id != 0) {
+		if (ctx->capture_cursor && ctx->cursor_texture && ctx->cursor_visible) {
+			/* KMS cursor planes are premultiplied */
+			gs_blend_state_push();
+			gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 			gs_matrix_push();
 			gs_matrix_translate3f((float)ctx->cursor_x, (float)ctx->cursor_y, 0.0f);
 
@@ -654,6 +728,7 @@ static void kmscap_video_render(void *data, gs_effect_t *effect)
 			/* Restore base texture for next pass if any */
 			gs_effect_set_texture(image, ctx->texture);
 			gs_matrix_pop();
+			gs_blend_state_pop();
 		}
 	}
 }
