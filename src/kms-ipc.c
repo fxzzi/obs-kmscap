@@ -134,19 +134,6 @@ int ipc_kms_enumerate_crtcs(int ipc_fd, kms_crtc_info_t *out, int max_out)
 	return count;
 }
 
-uint32_t ipc_kms_get_current_fb_id(int ipc_fd, uint32_t crtc_id)
-{
-	if (ipc_fd < 0) return 0;
-
-	struct kms_req req = { .magic = KMS_IPC_MAGIC, .type = KMS_REQ_GET_CURRENT_FB_ID, .crtc_id = crtc_id };
-	if (!ipc_send_req(ipc_fd, &req)) return 0;
-
-	struct kms_resp resp;
-	if (!ipc_recv_resp(ipc_fd, &resp, NULL, 0) || resp.status < 0) return 0;
-
-	return resp.fb_id;
-}
-
 uint32_t ipc_kms_find_cursor_plane(int ipc_fd, uint32_t crtc_id)
 {
 	if (ipc_fd < 0) return 0;
@@ -160,19 +147,21 @@ uint32_t ipc_kms_find_cursor_plane(int ipc_fd, uint32_t crtc_id)
 	return resp.plane_id;
 }
 
-bool ipc_kms_get_plane_fb(int ipc_fd, uint32_t plane_id, uint32_t *fb_id, int *x, int *y)
+bool ipc_kms_poll(int ipc_fd, uint32_t crtc_id, uint32_t cursor_plane_id, kms_poll_t *out)
 {
-	if (ipc_fd < 0) return false;
+	if (ipc_fd < 0 || !out) return false;
 
-	struct kms_req req = { .magic = KMS_IPC_MAGIC, .type = KMS_REQ_GET_PLANE_FB, .plane_id = plane_id };
+	struct kms_req req = {
+		.magic = KMS_IPC_MAGIC,
+		.type  = KMS_REQ_POLL,
+		.poll  = { .crtc_id = crtc_id, .cursor_plane_id = cursor_plane_id },
+	};
 	if (!ipc_send_req(ipc_fd, &req)) return false;
 
 	struct kms_resp resp;
 	if (!ipc_recv_resp(ipc_fd, &resp, NULL, 0) || resp.status < 0) return false;
 
-	if (fb_id) *fb_id = resp.plane_fb.fb_id;
-	if (x) *x = resp.plane_fb.x;
-	if (y) *y = resp.plane_fb.y;
+	*out = resp.poll;
 	return true;
 }
 

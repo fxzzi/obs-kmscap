@@ -407,12 +407,13 @@ static void kmscap_build_color_matrix(int color_space, struct matrix4 *m)
 	m->t.w = 1.0f;
 }
 
-static uint32_t kmscap_get_current_fb_id(kmscap_ctx_t *ctx)
+static bool kmscap_poll(kmscap_ctx_t *ctx, kms_poll_t *out)
 {
 	if (ctx->ipc_fd < 0 || ctx->crtc_id == 0)
-		return 0;
+		return false;
 
-	return ipc_kms_get_current_fb_id(ctx->ipc_fd, ctx->crtc_id);
+	uint32_t cursor_plane = ctx->capture_cursor ? ctx->cursor_plane_id : 0;
+	return ipc_kms_poll(ctx->ipc_fd, ctx->crtc_id, cursor_plane, out);
 }
 
 /**
@@ -420,9 +421,8 @@ static uint32_t kmscap_get_current_fb_id(kmscap_ctx_t *ctx)
  * For NV12, imports the Y plane (GS_R8) and UV plane (GS_R8G8) separately.
  * Returns true on success.
  */
-static bool kmscap_import_fb(kmscap_ctx_t *ctx)
+static bool kmscap_import_fb(kmscap_ctx_t *ctx, uint32_t fb_id)
 {
-	uint32_t fb_id = kmscap_get_current_fb_id(ctx);
 	if (fb_id == 0) {
 		blog(LOG_WARNING,
 		     "[kmscap] CRTC %u has no active framebuffer", ctx->crtc_id);
@@ -575,18 +575,14 @@ static bool kmscap_import_fb(kmscap_ctx_t *ctx)
 /**
  * (Re-)import the cursor if needed.
  */
-static bool kmscap_import_cursor_fb(kmscap_ctx_t *ctx)
+static bool kmscap_import_cursor_fb(kmscap_ctx_t *ctx, const kms_poll_t *st)
 {
-	if (!ctx->capture_cursor || ctx->cursor_plane_id == 0)
+	if (!ctx->capture_cursor || ctx->cursor_plane_id == 0 || !st->cursor_ok)
 		return false;
 
-	uint32_t fb_id = 0;
-	int cx = 0, cy = 0;
-	if (!ipc_kms_get_plane_fb(ctx->ipc_fd, ctx->cursor_plane_id, &fb_id, &cx, &cy))
-		return false;
-
-	ctx->cursor_x = cx;
-	ctx->cursor_y = cy;
+	uint32_t fb_id = st->cursor_fb_id;
+	ctx->cursor_x = st->cursor_x;
+	ctx->cursor_y = st->cursor_y;
 
 	ctx->cursor_visible = fb_id != 0;
 	if (fb_id == 0)
@@ -732,9 +728,13 @@ static bool kmscap_open(kmscap_ctx_t *ctx)
 
 	ctx->cursor_plane_id = ipc_kms_find_cursor_plane(ctx->ipc_fd, ctx->crtc_id);
 
-	kmscap_import_cursor_fb(ctx);
+	kms_poll_t st;
+	if (!kmscap_poll(ctx, &st))
+		return false;
 
-	return kmscap_import_fb(ctx);
+	kmscap_import_cursor_fb(ctx, &st);
+
+	return kmscap_import_fb(ctx, st.fb_id);
 }
 
 static void kmscap_close(kmscap_ctx_t *ctx)
@@ -839,18 +839,14 @@ static void kmscap_video_tick(void *data, float seconds)
 	if (!obs_source_showing(ctx->source))
 		return;
 
-	/* Poll for FB change (compositor may flip between double buffers). */
-	uint32_t current_fb = kmscap_get_current_fb_id(ctx);
-	if (current_fb == 0)
+	kms_poll_t st;
+	if (!kmscap_poll(ctx, &st) || st.fb_id == 0)
 		return;
 
-	if (current_fb != ctx->fb_id)
-		kmscap_import_fb(ctx);
+	if (st.fb_id != ctx->fb_id)
+		kmscap_import_fb(ctx, st.fb_id);
 
-	/* Cursor update */
-	if (ctx->capture_cursor && ctx->cursor_plane_id != 0) {
-		kmscap_import_cursor_fb(ctx);
-	}
+	kmscap_import_cursor_fb(ctx, &st);
 }
 
 static void kmscap_video_render(void *data, gs_effect_t *effect)

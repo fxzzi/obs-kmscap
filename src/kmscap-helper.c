@@ -74,11 +74,15 @@ static void handle_request(int ipc_fd, const struct kms_req *req)
 		ipc_send_resp(ipc_fd, &resp, NULL, 0);
 		break;
 
-	case KMS_REQ_GET_CURRENT_FB_ID:
-		if (g_drm_fd < 0) {
+	case KMS_REQ_POLL:
+		if (g_drm_fd < 0 ||
+		    !get_current_fb_id(req->poll.crtc_id, &resp.poll.fb_id)) {
 			resp.status = -1;
-		} else if (!get_current_fb_id(req->crtc_id, &resp.fb_id)) {
-			resp.status = -1;
+		} else if (req->poll.cursor_plane_id) {
+			resp.poll.cursor_ok = kms_get_plane_fb(
+				g_drm_fd, req->poll.cursor_plane_id,
+				&resp.poll.cursor_fb_id,
+				&resp.poll.cursor_x, &resp.poll.cursor_y);
 		}
 		ipc_send_resp(ipc_fd, &resp, NULL, 0);
 		break;
@@ -88,23 +92,6 @@ static void handle_request(int ipc_fd, const struct kms_req *req)
 			resp.status = -1;
 		} else {
 			resp.plane_id = kms_find_cursor_plane(g_drm_fd, req->crtc_id);
-		}
-		ipc_send_resp(ipc_fd, &resp, NULL, 0);
-		break;
-
-	case KMS_REQ_GET_PLANE_FB:
-		if (g_drm_fd < 0) {
-			resp.status = -1;
-		} else {
-			uint32_t fb_id = 0;
-			int x = 0, y = 0;
-			if (kms_get_plane_fb(g_drm_fd, req->plane_id, &fb_id, &x, &y)) {
-				resp.plane_fb.fb_id = fb_id;
-				resp.plane_fb.x = x;
-				resp.plane_fb.y = y;
-			} else {
-				resp.status = -1;
-			}
 		}
 		ipc_send_resp(ipc_fd, &resp, NULL, 0);
 		break;

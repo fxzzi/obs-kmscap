@@ -20,9 +20,8 @@ enum kms_req_type {
 	KMS_REQ_OPEN,
 	KMS_REQ_ENUM_CRTCS,
 	KMS_REQ_FIND_CURSOR,
-	KMS_REQ_GET_PLANE_FB,
 	KMS_REQ_GET_FB_INFO_AND_FDS,
-	KMS_REQ_GET_CURRENT_FB_ID,
+	KMS_REQ_POLL,
 	KMS_REQ_QUIT
 };
 
@@ -34,8 +33,20 @@ struct kms_req {
 		uint32_t crtc_id;
 		uint32_t plane_id;
 		uint32_t fb_id;
+		struct {
+			uint32_t crtc_id;
+			uint32_t cursor_plane_id;
+		} poll;
 	};
 };
+
+typedef struct {
+	uint32_t fb_id;
+	bool     cursor_ok;
+	uint32_t cursor_fb_id;
+	int      cursor_x;
+	int      cursor_y;
+} kms_poll_t;
 
 struct kms_resp {
 	uint32_t magic;
@@ -45,14 +56,9 @@ struct kms_resp {
 			int count;
 			kms_crtc_info_t crtcs[KMS_MAX_CRTCS];
 		} enum_crtcs;
-		uint32_t fb_id;
 		uint32_t plane_id;
-		struct {
-			uint32_t fb_id;
-			int x;
-			int y;
-		} plane_fb;
 		kms_fb_t fb_info; /* DMA-BUF FDs will be passed via SCM_RIGHTS */
+		kms_poll_t poll;
 	};
 };
 
@@ -70,10 +76,9 @@ int ipc_kms_open_device(const char *path, pid_t *helper_pid);
 void ipc_kms_close_device(int ipc_fd, pid_t helper_pid);
 
 int ipc_kms_enumerate_crtcs(int ipc_fd, kms_crtc_info_t *out, int max_out);
-uint32_t ipc_kms_get_current_fb_id(int ipc_fd, uint32_t crtc_id);
 uint32_t ipc_kms_find_cursor_plane(int ipc_fd, uint32_t crtc_id);
-bool ipc_kms_get_plane_fb(int ipc_fd, uint32_t plane_id, uint32_t *fb_id, int *x, int *y);
 bool ipc_kms_get_fb2_and_fds(int ipc_fd, uint32_t fb_id, kms_fb_t *out);
+bool ipc_kms_poll(int ipc_fd, uint32_t crtc_id, uint32_t cursor_plane_id, kms_poll_t *out);
 
 /* Internal IPC messaging utilities used by both sides */
 
