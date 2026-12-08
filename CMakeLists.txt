@@ -64,9 +64,13 @@ if(OS_LINUX)
   add_executable(obs-kmscap-helper src/kmscap-helper.c src/kms-utils.c src/kms-ipc.c)
   target_link_libraries(obs-kmscap-helper PRIVATE PkgConfig::Libdrm)
   target_compile_definitions(obs-kmscap-helper PRIVATE OS_LINUX KMSCAP_HELPER_DAEMON)
-  install(TARGETS obs-kmscap-helper DESTINATION bin)
+  include(GNUInstallDirs)
+  install(TARGETS obs-kmscap-helper DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-  target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE OS_LINUX)
+  target_compile_definitions(
+    ${CMAKE_PROJECT_NAME}
+    PRIVATE OS_LINUX KMSCAP_HELPER_PATH="${CMAKE_INSTALL_FULL_BINDIR}/obs-kmscap-helper"
+  )
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

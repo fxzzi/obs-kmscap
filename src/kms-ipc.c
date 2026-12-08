@@ -30,8 +30,8 @@
 #include <obs-module.h>
 #endif
 
-#ifndef CMAKE_INSTALL_PREFIX
-#define CMAKE_INSTALL_PREFIX "/usr/local"
+#ifndef KMSCAP_HELPER_PATH
+#define KMSCAP_HELPER_PATH "/usr/local/bin/obs-kmscap-helper"
 #endif
 
 /* ---------------------------------------------------------------------- */
@@ -70,8 +70,7 @@ int ipc_kms_open_device(const char *path, pid_t *helper_pid)
 		/* PATH first, so a capability wrapper (e.g. NixOS
 		 * security.wrappers) wins over the unprivileged installed binary */
 		execlp("obs-kmscap-helper", "obs-kmscap-helper", fd_str, NULL);
-		execl(CMAKE_INSTALL_PREFIX "/bin/obs-kmscap-helper",
-		      "obs-kmscap-helper", fd_str, NULL);
+		execl(KMSCAP_HELPER_PATH, "obs-kmscap-helper", fd_str, NULL);
 
 		fprintf(stderr, "[kmscap-helper] Failed to execute helper daemon: %s\n", strerror(errno));
 		exit(1);
