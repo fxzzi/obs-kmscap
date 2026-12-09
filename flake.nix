@@ -1,5 +1,5 @@
 {
-  description = "obs-kmscap - zero-copy KMS/DRM screen capture plugin for OBS Studio";
+  description = "zero-copy KMS/DRM screen capture plugin for OBS Studio";
 
   outputs =
     args:
