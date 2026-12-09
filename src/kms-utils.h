@@ -125,6 +125,13 @@ uint32_t kms_find_primary_plane(int fd, uint32_t crtc_id);
 bool kms_get_plane_fb(int fd, uint32_t plane_id, uint32_t *fb_id, int *x, int *y);
 
 /**
+ * Get the framebuffer a CRTC is scanning out: the primary plane's FB_ID, or
+ * the legacy CRTC buffer if there's no primary plane or it reports none.
+ * Needs no privileges.
+ */
+bool kms_get_crtc_fb(int fd, uint32_t crtc_id, uint32_t primary_plane, uint32_t *fb_id);
+
+/**
  * Retrieve framebuffer metadata using drmModeGetFB2.
  * Requires kernel >= 5.7.
  *

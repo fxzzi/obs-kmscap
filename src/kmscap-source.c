@@ -60,9 +60,13 @@ typedef struct {
 	char    dri_path[64]; /* e.g. /dev/dri/card1              */
 	uint32_t crtc_id;     /* selected CRTC (0 = first active) */
 
-	/* IPC to helper daemon */
+	/* IPC to helper daemon, only for exporting new fbs */
 	int ipc_fd;
 	pid_t helper_pid;
+
+	/* Our own unprivileged fd on the card, for polling every tick */
+	int      drm_fd;
+	uint32_t primary_plane_id;
 
 	/* Current capture state */
 	uint32_t     fb_id;    /* last known scanout FB id          */
@@ -92,6 +96,14 @@ typedef struct {
 	int          cursor_x;
 	int          cursor_y;
 } kmscap_ctx_t;
+
+typedef struct {
+	uint32_t fb_id;
+	bool     cursor_ok;
+	uint32_t cursor_fb_id;
+	int      cursor_x;
+	int      cursor_y;
+} kms_poll_t;
 
 static void kmscap_cursor_unmap(kmscap_ctx_t *ctx)
 {
@@ -409,11 +421,20 @@ static void kmscap_build_color_matrix(int color_space, struct matrix4 *m)
 
 static bool kmscap_poll(kmscap_ctx_t *ctx, kms_poll_t *out)
 {
-	if (ctx->ipc_fd < 0 || ctx->crtc_id == 0)
+	if (ctx->drm_fd < 0 || ctx->crtc_id == 0)
 		return false;
 
-	uint32_t cursor_plane = ctx->capture_cursor ? ctx->cursor_plane_id : 0;
-	return ipc_kms_poll(ctx->ipc_fd, ctx->crtc_id, cursor_plane, out);
+	/* Reading plane state needs no privileges, so do it here rather than
+	 * a round trip through the helper every tick. */
+	memset(out, 0, sizeof(*out));
+	if (!kms_get_crtc_fb(ctx->drm_fd, ctx->crtc_id, ctx->primary_plane_id, &out->fb_id))
+		return false;
+
+	if (ctx->capture_cursor && ctx->cursor_plane_id)
+		out->cursor_ok = kms_get_plane_fb(ctx->drm_fd, ctx->cursor_plane_id,
+						  &out->cursor_fb_id, &out->cursor_x,
+						  &out->cursor_y);
+	return true;
 }
 
 /**
@@ -723,10 +744,17 @@ static bool kmscap_open(kmscap_ctx_t *ctx)
 		return false;
 	}
 
+	ctx->drm_fd = kms_open_device(ctx->dri_path);
+	if (ctx->drm_fd < 0) {
+		kmscap_close(ctx);
+		return false;
+	}
+
 	blog(LOG_INFO, "[kmscap] Opened %s, using CRTC %u",
 	     ctx->dri_path, ctx->crtc_id);
 
-	ctx->cursor_plane_id = ipc_kms_find_cursor_plane(ctx->ipc_fd, ctx->crtc_id);
+	ctx->primary_plane_id = kms_find_primary_plane(ctx->drm_fd, ctx->crtc_id);
+	ctx->cursor_plane_id  = kms_find_cursor_plane(ctx->drm_fd, ctx->crtc_id);
 
 	kms_poll_t st;
 	if (!kmscap_poll(ctx, &st))
@@ -743,6 +771,10 @@ static void kmscap_close(kmscap_ctx_t *ctx)
 	ipc_kms_close_device(ctx->ipc_fd, ctx->helper_pid);
 	ctx->ipc_fd  = -1;
 	ctx->helper_pid = 0;
+	kms_close_device(ctx->drm_fd);
+	ctx->drm_fd = -1;
+	ctx->primary_plane_id = 0;
+	ctx->cursor_plane_id  = 0;
 	ctx->crtc_id = 0;
 }
 
@@ -762,6 +794,7 @@ static void *kmscap_create(obs_data_t *settings, obs_source_t *source)
 	ctx->source = source;
 	ctx->ipc_fd = -1;
 	ctx->helper_pid = 0;
+	ctx->drm_fd = -1;
 	for (int i = 0; i < KMS_MAX_PLANES; i++) {
 		ctx->fb.fds[i] = -1;
 		ctx->cursor_fb.fds[i] = -1;

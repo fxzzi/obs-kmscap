@@ -41,18 +41,21 @@
 /* Device open/close                                                        */
 /* ---------------------------------------------------------------------- */
 
-static void kms_plane_props_reset(void);
+static void kms_plane_props_forget(int fd);
 
 int kms_open_device(const char *path)
 {
-	kms_plane_props_reset();
-
 	int fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		blog(LOG_WARNING, "[kmscap] Cannot open DRI device %s: %s",
 		     path, strerror(errno));
 		return -1;
 	}
+
+	/* The first fd opened on a card with no master becomes master, e.g. if
+	 * the compositor is restarting. We only ever read, so never keep it. */
+	if (drmIsMaster(fd))
+		drmDropMaster(fd);
 
 	/* Allow driver to expose all planes, not just the "primary" ones. */
 	if (drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) != 0) {
@@ -72,8 +75,10 @@ int kms_open_device(const char *path)
 
 void kms_close_device(int fd)
 {
-	if (fd >= 0)
+	if (fd >= 0) {
+		kms_plane_props_forget(fd);
 		close(fd);
+	}
 }
 
 /* ---------------------------------------------------------------------- */
@@ -230,7 +235,10 @@ uint32_t kms_find_primary_plane(int fd, uint32_t crtc_id)
 
 #define KMS_PLANE_PROPS_CACHE 8
 
+/* Keyed on fd too: the plugin can have sources open on several cards, and
+ * plane and property ids are only unique per device. */
 typedef struct {
+	int fd;
 	uint32_t plane_id;
 	uint32_t fb, x, y;
 } kms_plane_props_t;
@@ -238,16 +246,18 @@ typedef struct {
 static kms_plane_props_t g_plane_props[KMS_PLANE_PROPS_CACHE];
 static unsigned g_plane_props_next;
 
-static void kms_plane_props_reset(void)
+static void kms_plane_props_forget(int fd)
 {
-	memset(g_plane_props, 0, sizeof(g_plane_props));
-	g_plane_props_next = 0;
+	for (int i = 0; i < KMS_PLANE_PROPS_CACHE; i++) {
+		if (g_plane_props[i].fd == fd)
+			memset(&g_plane_props[i], 0, sizeof(g_plane_props[i]));
+	}
 }
 
 static const kms_plane_props_t *kms_plane_props(int fd, uint32_t plane_id)
 {
 	for (int i = 0; i < KMS_PLANE_PROPS_CACHE; i++) {
-		if (g_plane_props[i].plane_id == plane_id)
+		if (g_plane_props[i].fd == fd && g_plane_props[i].plane_id == plane_id)
 			return &g_plane_props[i];
 	}
 
@@ -256,7 +266,7 @@ static const kms_plane_props_t *kms_plane_props(int fd, uint32_t plane_id)
 	if (!props)
 		return NULL;
 
-	kms_plane_props_t pp = { .plane_id = plane_id };
+	kms_plane_props_t pp = { .fd = fd, .plane_id = plane_id };
 	for (uint32_t i = 0; i < props->count_props; i++) {
 		drmModePropertyPtr prop = drmModeGetProperty(fd, props->props[i]);
 		if (!prop)
@@ -320,6 +330,20 @@ bool kms_get_plane_fb(int fd, uint32_t plane_id, uint32_t *fb_id, int *x, int *y
 		return false;
 	}
 
+	return true;
+}
+
+bool kms_get_crtc_fb(int fd, uint32_t crtc_id, uint32_t primary_plane, uint32_t *fb_id)
+{
+	*fb_id = 0;
+	if (primary_plane && kms_get_plane_fb(fd, primary_plane, fb_id, NULL, NULL) && *fb_id != 0)
+		return true;
+
+	drmModeCrtcPtr crtc = drmModeGetCrtc(fd, crtc_id);
+	if (!crtc)
+		return false;
+	*fb_id = crtc->buffer_id;
+	drmModeFreeCrtc(crtc);
 	return true;
 }
 
