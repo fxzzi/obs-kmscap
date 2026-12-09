@@ -235,6 +235,10 @@ uint32_t kms_find_primary_plane(int fd, uint32_t crtc_id)
 
 #define KMS_PLANE_PROPS_CACHE 8
 
+/* Upper bound on properties per plane, so reading them is one ioctl. Planes
+ * have ~20; if a driver ever reports more, the slow path takes over. */
+#define KMS_MAX_PLANE_PROPS 64
+
 /* Keyed on fd too: the plugin can have sources open on several cards, and
  * plane and property ids are only unique per device. */
 typedef struct {
@@ -296,24 +300,33 @@ bool kms_get_plane_fb(int fd, uint32_t plane_id, uint32_t *fb_id, int *x, int *y
 	const kms_plane_props_t *pp = kms_plane_props(fd, plane_id);
 	bool found_x = false, found_y = false, found_fb = false;
 
-	drmModeObjectPropertiesPtr props = pp ?
-		drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE) : NULL;
-	if (props) {
-		for (uint32_t i = 0; i < props->count_props; i++) {
-			uint32_t id = props->props[i];
-			uint64_t val = props->prop_values[i];
-			if (id == pp->fb) {
-				*fb_id = (uint32_t)val;
+	/* This runs every tick. drmModeObjectGetProperties asks the kernel
+	 * twice (count, then values), so call the ioctl once with room for
+	 * every property instead. */
+	uint32_t ids[KMS_MAX_PLANE_PROPS];
+	uint64_t vals[KMS_MAX_PLANE_PROPS];
+	struct drm_mode_obj_get_properties args = {
+		.props_ptr       = (uintptr_t)ids,
+		.prop_values_ptr = (uintptr_t)vals,
+		.count_props     = KMS_MAX_PLANE_PROPS,
+		.obj_id          = plane_id,
+		.obj_type        = DRM_MODE_OBJECT_PLANE,
+	};
+	if (pp && drmIoctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &args) == 0) {
+		uint32_t n = args.count_props < KMS_MAX_PLANE_PROPS ?
+			     args.count_props : KMS_MAX_PLANE_PROPS;
+		for (uint32_t i = 0; i < n; i++) {
+			if (ids[i] == pp->fb) {
+				*fb_id = (uint32_t)vals[i];
 				found_fb = true;
-			} else if (pp->x && id == pp->x) {
-				if (x) *x = (int)(int64_t)val;
+			} else if (pp->x && ids[i] == pp->x) {
+				if (x) *x = (int)(int64_t)vals[i];
 				found_x = true;
-			} else if (pp->y && id == pp->y) {
-				if (y) *y = (int)(int64_t)val;
+			} else if (pp->y && ids[i] == pp->y) {
+				if (y) *y = (int)(int64_t)vals[i];
 				found_y = true;
 			}
 		}
-		drmModeFreeObjectProperties(props);
 	}
 
 	if (found_fb && (found_x || !x) && (found_y || !y))
