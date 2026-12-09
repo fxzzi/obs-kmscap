@@ -1,0 +1,7 @@
+# tack pins
+[tack]
+recomposable = true
+
+[inputs]
+[inputs.nixpkgs]
+url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst"

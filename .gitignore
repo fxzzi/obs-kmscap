@@ -24,3 +24,9 @@
 
 # Exclude CMake build number cache
 /cmake/.CMakeBuildNumber
+
+# Nix
+!flake.nix
+!/nix
+!/.tack
+!/.tack/pins.lock.json
