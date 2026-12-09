@@ -103,7 +103,10 @@ static void handle_request(int ipc_fd, const struct kms_req *req)
 		} else {
 			kms_fb_t fb;
 			if (kms_get_fb2(g_drm_fd, req->fb_id, &fb)) {
-				if (kms_export_dmabuf_fds(g_drm_fd, &fb)) {
+				/* the dmabufs keep the buffer alive from here on */
+				bool exported = kms_export_dmabuf_fds(g_drm_fd, &fb);
+				kms_close_fb_handles(g_drm_fd, &fb);
+				if (exported) {
 					resp.fb_info = fb;
 					/* Collect valid FDs to send */
 					int fds_to_send[KMS_MAX_PLANES];

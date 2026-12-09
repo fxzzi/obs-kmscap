@@ -487,6 +487,34 @@ void kms_release_fb_fds(kms_fb_t *fb)
 	}
 }
 
+void kms_close_fb_handles(int fd, kms_fb_t *fb)
+{
+	if (fd < 0 || !fb)
+		return;
+
+	/* GETFB2 hands out a new GEM handle per call, and each one keeps its
+	 * buffer alive until closed. Planes may share a handle. */
+	for (uint32_t i = 0; i < fb->num_planes; i++) {
+		uint32_t handle = fb->handles[i];
+		if (!handle)
+			continue;
+
+		bool already = false;
+		for (uint32_t j = 0; j < i; j++) {
+			if (fb->handles[j] == handle) {
+				already = true;
+				break;
+			}
+		}
+		if (!already && drmCloseBufferHandle(fd, handle) != 0)
+			blog(LOG_WARNING, "[kmscap] Failed to close GEM handle %u: %s",
+			     handle, strerror(errno));
+	}
+
+	for (int i = 0; i < KMS_MAX_PLANES; i++)
+		fb->handles[i] = 0;
+}
+
 /* ---------------------------------------------------------------------- */
 /* Format mapping                                                            */
 /* ---------------------------------------------------------------------- */

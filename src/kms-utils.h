@@ -151,6 +151,12 @@ bool kms_export_dmabuf_fds(int fd, kms_fb_t *fb);
 void kms_release_fb_fds(kms_fb_t *fb);
 
 /**
+ * Close the GEM handles kms_get_fb2() created on @fd, once they've been
+ * exported. Must be called for every successful kms_get_fb2().
+ */
+void kms_close_fb_handles(int fd, kms_fb_t *fb);
+
+/**
  * Map a DRM fourcc format code to the corresponding OBS gs_color_format.
  * Returns GS_UNKNOWN if the format is not supported.
  *
